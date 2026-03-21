@@ -117,7 +117,7 @@ type DispatchTelegramMessageParams = {
   textLimit: number;
   telegramCfg: TelegramAccountConfig;
   telegramDeps?: TelegramBotDeps;
-  opts: Pick<TelegramBotOptions, "token">;
+  opts: Pick<TelegramBotOptions, "token" | "fetchAbortSignal">;
 };
 
 type TelegramReasoningLevel = "off" | "on" | "stream";
@@ -217,6 +217,7 @@ export const dispatchTelegramMessage = async ({
       ? createTelegramDraftStream({
           api: bot.api,
           chatId,
+          abortSignal: opts.fetchAbortSignal,
           maxChars: draftMaxChars,
           thread: threadSpec,
           previewTransport: useMessagePreviewTransportForDm ? "message" : "auto",
@@ -479,6 +480,7 @@ export const dispatchTelegramMessage = async ({
     const result = await deliverReplies({
       ...deliveryBaseOptions,
       replies: [payload],
+      abortSignal: opts.fetchAbortSignal,
       onVoiceRecording: sendRecordVoice,
       silent: silentErrorReplies && payload.isError === true,
     });
@@ -508,6 +510,7 @@ export const dispatchTelegramMessage = async ({
     activePreviewLifecycleByLane,
     retainPreviewOnCleanupByLane,
     draftMaxChars,
+    abortSignal: opts.fetchAbortSignal,
     applyTextToPayload,
     sendPayload,
     flushDraftLane,
@@ -866,6 +869,7 @@ export const dispatchTelegramMessage = async ({
     const result = await deliverReplies({
       replies: [{ text: fallbackText }],
       ...deliveryBaseOptions,
+      abortSignal: opts.fetchAbortSignal,
       silent: silentErrorReplies && (dispatchError != null || hadErrorReplyFailureOrSkip),
     });
     sentFallback = result.delivered;

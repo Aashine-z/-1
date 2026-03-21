@@ -71,6 +71,9 @@ const { createTelegramBotCalls } = vi.hoisted(() => ({
 const { createdBotStops } = vi.hoisted(() => ({
   createdBotStops: [] as Array<ReturnType<typeof vi.fn<() => void>>>,
 }));
+const { markTelegramNetworkHealthyFromBotSpy } = vi.hoisted(() => ({
+  markTelegramNetworkHealthyFromBotSpy: vi.fn(),
+}));
 
 const { computeBackoff, sleepWithAbort } = vi.hoisted(() => ({
   computeBackoff: vi.fn(() => 0),
@@ -93,12 +96,14 @@ type RunnerStub = {
   task: () => Promise<void>;
   stop: ReturnType<typeof vi.fn<() => void | Promise<void>>>;
   isRunning: () => boolean;
+  size: () => number;
 };
 
 const makeRunnerStub = (overrides: Partial<RunnerStub> = {}): RunnerStub => ({
   task: overrides.task ?? (() => Promise.resolve()),
   stop: overrides.stop ?? vi.fn<() => void | Promise<void>>(),
   isRunning: overrides.isRunning ?? (() => false),
+  size: overrides.size ?? (() => 0),
 });
 
 function makeRecoverableFetchError() {
@@ -178,7 +183,7 @@ async function runMonitorAndCaptureStartupOrder(params?: { persistedOffset?: num
   return { order };
 }
 
-function mockRunOnceWithStalledPollingRunner(): {
+function mockRunOnceWithStalledPollingRunner(options?: { size?: () => number }): {
   stop: ReturnType<typeof vi.fn<() => void | Promise<void>>>;
   waitForTaskStart: () => Promise<void>;
 } {
@@ -209,6 +214,7 @@ function mockRunOnceWithStalledPollingRunner(): {
         }),
       stop,
       isRunning: () => running,
+      size: options?.size ?? (() => 0),
     }),
   );
   return {
@@ -281,6 +287,7 @@ vi.mock("./bot.js", () => ({
       start: vi.fn(),
     };
   },
+  markTelegramNetworkHealthyFromBot: markTelegramNetworkHealthyFromBotSpy,
 }));
 
 // Mock the grammyjs/runner to resolve immediately
@@ -362,6 +369,7 @@ describe("monitorTelegramProvider (grammY)", () => {
     resetUnhandledRejection();
     createTelegramBotErrors.length = 0;
     createdBotStops.length = 0;
+    markTelegramNetworkHealthyFromBotSpy.mockClear();
     consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
@@ -703,6 +711,191 @@ describe("monitorTelegramProvider (grammY)", () => {
     vi.useRealTimers();
   });
 
+  it("treats repeated failed getUpdates attempts as stalled polling", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const abort = new AbortController();
+    const { stop, waitForTaskStart } = mockRunOnceWithStalledPollingRunner();
+    mockRunOnceAndAbort(abort);
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+    await waitForTaskStart();
+    const middleware = api.config.use.mock.calls.at(-1)?.[0] as
+      | ((prev: (...args: unknown[]) => Promise<unknown>, method: string) => Promise<unknown>)
+      | undefined;
+    expect(typeof middleware).toBe("function");
+
+    const failingGetUpdates = vi.fn(async () => {
+      throw makeRecoverableFetchError();
+    });
+    await expect(middleware?.(failingGetUpdates, "getUpdates")).rejects.toBeDefined();
+    vi.advanceTimersByTime(20_000);
+    await expect(middleware?.(failingGetUpdates, "getUpdates")).rejects.toBeDefined();
+    vi.advanceTimersByTime(20_000);
+    await expect(middleware?.(failingGetUpdates, "getUpdates")).rejects.toBeDefined();
+    vi.advanceTimersByTime(60_000);
+    await monitor;
+
+    expect(stop).toHaveBeenCalled();
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("clamps configured poll stall thresholds below the long-poll safety floor", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loadConfig.mockReturnValueOnce({
+      agents: { defaults: { maxConcurrent: 2 } },
+      channels: {
+        telegram: {
+          network: {
+            pollStallThresholdMs: 5_000,
+          },
+        },
+      },
+    });
+    const abort = new AbortController();
+    const { stop } = mockRunOnceWithStalledPollingRunner();
+    mockRunOnceAndAbort(abort);
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(40_000);
+    await Promise.resolve();
+    expect(stop).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(55_000);
+    await monitor;
+
+    expect(stop).toHaveBeenCalled();
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("clamps configured poll stall thresholds between 31s and 59s to the safety floor", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loadConfig.mockReturnValueOnce({
+      agents: { defaults: { maxConcurrent: 2 } },
+      channels: {
+        telegram: {
+          network: {
+            pollStallThresholdMs: 35_000,
+          },
+        },
+      },
+    });
+    const abort = new AbortController();
+    const { stop } = mockRunOnceWithStalledPollingRunner();
+    mockRunOnceAndAbort(abort);
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(40_000);
+    await Promise.resolve();
+
+    expect(stop).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(55_000);
+    await monitor;
+    expect(stop).toHaveBeenCalled();
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("honors configured poll stall thresholds between 60s and 89s", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    loadConfig.mockReturnValueOnce({
+      agents: { defaults: { maxConcurrent: 2 } },
+      channels: {
+        telegram: {
+          network: {
+            pollStallThresholdMs: 65_000,
+          },
+        },
+      },
+    });
+    const abort = new AbortController();
+    const { stop } = mockRunOnceWithStalledPollingRunner();
+    mockRunOnceAndAbort(abort);
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(60_000);
+    await Promise.resolve();
+    expect(stop).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(20_000);
+    await monitor;
+    expect(stop).toHaveBeenCalled();
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("does not force-restart stalled polling while updates are still in flight", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const abort = new AbortController();
+    let running = true;
+    const stop = vi.fn(async () => {
+      running = false;
+    });
+    runSpy.mockImplementationOnce(() =>
+      makeRunnerStub({
+        task: () =>
+          new Promise<void>((resolve) => {
+            abort.signal.addEventListener(
+              "abort",
+              () => {
+                running = false;
+                resolve();
+              },
+              { once: true },
+            );
+          }),
+        stop,
+        isRunning: () => running,
+        size: () => 1,
+      }),
+    );
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(150_000);
+    await Promise.resolve();
+
+    expect(stop).not.toHaveBeenCalled();
+    abort.abort();
+    await monitor;
+    vi.useRealTimers();
+  });
+
+  it("does not force-restart polling while in-flight updates remain active", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const abort = new AbortController();
+    const { stop } = mockRunOnceWithStalledPollingRunner({
+      size: () => 1,
+    });
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(11 * 60_000);
+    await Promise.resolve();
+
+    expect(stop).not.toHaveBeenCalled();
+    abort.abort();
+    await monitor;
+    vi.useRealTimers();
+  });
+
   it("confirms persisted offset with Telegram before starting runner", async () => {
     const { order } = await runMonitorAndCaptureStartupOrder({
       persistedOffset: 549076203,
@@ -710,6 +903,34 @@ describe("monitorTelegramProvider (grammY)", () => {
 
     expect(api.getUpdates).toHaveBeenCalledWith({ offset: 549076204, limit: 1, timeout: 0 });
     expect(order).toEqual(["deleteWebhook", "getUpdates", "run"]);
+  });
+
+  it("marks Telegram network healthy only after successful getUpdates completion", async () => {
+    const { monitorTelegramProvider } = await import("./monitor.js");
+    const abort = new AbortController();
+    const { waitForTaskStart } = mockRunOnceWithStalledPollingRunner();
+
+    const monitor = monitorTelegramProvider({ token: "tok", abortSignal: abort.signal });
+    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledTimes(1));
+    await waitForTaskStart();
+
+    const middleware = api.config.use.mock.calls.at(-1)?.[0] as
+      | ((prev: (...args: unknown[]) => Promise<unknown>, method: string) => Promise<unknown>)
+      | undefined;
+    expect(typeof middleware).toBe("function");
+
+    const successGetUpdates = vi.fn(async () => []);
+    await middleware?.(successGetUpdates, "getUpdates");
+    expect(markTelegramNetworkHealthyFromBotSpy).toHaveBeenCalledTimes(1);
+
+    const failedGetUpdates = vi.fn(async () => {
+      throw new Error("failed");
+    });
+    await expect(middleware?.(failedGetUpdates, "getUpdates")).rejects.toThrow("failed");
+    expect(markTelegramNetworkHealthyFromBotSpy).toHaveBeenCalledTimes(1);
+
+    abort.abort();
+    await monitor;
   });
 
   it("skips offset confirmation when no persisted offset exists", async () => {

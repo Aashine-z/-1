@@ -65,6 +65,10 @@ export type TelegramBotOptions = {
   /** Pre-resolved Telegram transport to reuse across bot instances. If not provided, creates a new one. */
   telegramTransport?: TelegramTransport;
   telegramDeps?: TelegramBotDeps;
+  onRecoverableSendChatActionNetworkFailure?: (params: {
+    error: unknown;
+    consecutiveFailures: number;
+  }) => void | Promise<void>;
 };
 
 export { getTelegramSequentialKey };
@@ -91,6 +95,7 @@ type TelegramFetchInput = Parameters<NonNullable<ApiClientOptions["fetch"]>>[0];
 type TelegramFetchInit = Parameters<NonNullable<ApiClientOptions["fetch"]>>[1];
 type GlobalFetchInput = Parameters<typeof globalThis.fetch>[0];
 type GlobalFetchInit = Parameters<typeof globalThis.fetch>[1];
+const TELEGRAM_NOTE_NETWORK_HEALTHY = Symbol.for("openclaw.telegram.note-network-healthy");
 
 function readRequestUrl(input: TelegramFetchInput): string | null {
   if (typeof input === "string") {
@@ -117,6 +122,110 @@ function extractTelegramApiMethod(input: TelegramFetchInput): string | null {
     return segments.length > 0 ? (segments.at(-1) ?? null) : null;
   } catch {
     return null;
+  }
+}
+
+async function shouldMarkTelegramNetworkHealthy(
+  response: unknown,
+  method?: string | null,
+): Promise<boolean> {
+  if (!response || typeof response !== "object") {
+    return false;
+  }
+
+  const typed = response as {
+    ok?: unknown;
+    status?: unknown;
+    headers?: unknown;
+  };
+
+  if (typeof typed.status !== "number" || !Number.isFinite(typed.status)) {
+    return false;
+  }
+
+  if (
+    typed.status < 200 ||
+    typed.status >= 600 ||
+    typed.status === 407 ||
+    (typed.status >= 300 && typed.status < 400)
+  ) {
+    return false;
+  }
+
+  const headers =
+    typed.headers &&
+    typeof typed.headers === "object" &&
+    "get" in typed.headers &&
+    typeof (typed.headers as { get?: unknown }).get === "function"
+      ? (typed.headers as { get: (name: string) => string | null })
+      : undefined;
+
+  if (!headers) {
+    return false;
+  }
+
+  // Treat responses as network-healthy only when they look like Bot API JSON.
+  // This avoids resetting outage streaks on proxy/captive-portal placeholders
+  // such as 200 HTML, 407 plaintext, or generic JSON intermediary errors.
+  const contentType = headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("application/json")) {
+    return false;
+  }
+
+  // For getUpdates, defer to grammY's own body-consumption path: a proxy may
+  // still drop a 200 JSON stream mid-read, and we should not clear outage
+  // streaks before that parse succeeds.
+  if (method === "getUpdates" && typed.status >= 200 && typed.status < 300) {
+    return false;
+  }
+
+  // Other success responses already prove transport health; avoid cloning/parsing
+  // response bodies on their hot paths.
+  if (typed.status >= 200 && typed.status < 300) {
+    return true;
+  }
+
+  const cloned = typed as {
+    clone?: unknown;
+  };
+  if (typeof cloned.clone !== "function") {
+    return false;
+  }
+
+  try {
+    const payload = await (
+      cloned.clone as () => {
+        json: () => Promise<unknown>;
+      }
+    )().json();
+    if (!payload || typeof payload !== "object") {
+      return false;
+    }
+    const parsed = payload as {
+      ok?: unknown;
+      error_code?: unknown;
+      description?: unknown;
+    };
+    if (parsed.ok === true) {
+      return true;
+    }
+    return (
+      parsed.ok === false &&
+      typeof parsed.error_code === "number" &&
+      typeof parsed.description === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function markTelegramNetworkHealthyFromBot(bot: unknown): void {
+  if (!bot || typeof bot !== "object") {
+    return;
+  }
+  const maybeNote = (bot as Record<PropertyKey, unknown>)[TELEGRAM_NOTE_NETWORK_HEALTHY];
+  if (typeof maybeNote === "function") {
+    (maybeNote as () => void)();
   }
 }
 
@@ -163,6 +272,7 @@ export function createTelegramBot(opts: TelegramBotOptions) {
   const fetchForClient = telegramTransport.fetch as unknown as NonNullable<
     ApiClientOptions["fetch"]
   >;
+  let noteTelegramNetworkHealthy: (() => void) | undefined;
 
   // When a shutdown abort signal is provided, wrap fetch so every Telegram API request
   // (especially long-polling getUpdates) aborts immediately on shutdown. Without this,
@@ -211,18 +321,26 @@ export function createTelegramBot(opts: TelegramBotOptions) {
   if (finalFetch) {
     const baseFetch = finalFetch;
     finalFetch = ((input: TelegramFetchInput, init?: TelegramFetchInit) => {
-      return Promise.resolve(baseFetch(input, init)).catch((err: unknown) => {
-        try {
-          tagTelegramNetworkError(err, {
-            method: extractTelegramApiMethod(input),
-            url: readRequestUrl(input),
-          });
-        } catch {
-          // Tagging is best-effort; preserve the original fetch failure if the
-          // error object cannot accept extra metadata.
-        }
-        throw err;
-      });
+      const method = extractTelegramApiMethod(input);
+      return Promise.resolve(baseFetch(input, init))
+        .then(async (response) => {
+          if (await shouldMarkTelegramNetworkHealthy(response, method)) {
+            noteTelegramNetworkHealthy?.();
+          }
+          return response;
+        })
+        .catch((err: unknown) => {
+          try {
+            tagTelegramNetworkError(err, {
+              method,
+              url: readRequestUrl(input),
+            });
+          } catch {
+            // Tagging is best-effort; preserve the original fetch failure if the
+            // error object cannot accept extra metadata.
+          }
+          throw err;
+        });
     }) as unknown as NonNullable<ApiClientOptions["fetch"]>;
   }
 
@@ -241,6 +359,12 @@ export function createTelegramBot(opts: TelegramBotOptions) {
       : undefined;
 
   const bot = new botRuntime.Bot(opts.token, client ? { client } : undefined);
+  if (noteTelegramNetworkHealthy) {
+    Object.defineProperty(bot, TELEGRAM_NOTE_NETWORK_HEALTHY, {
+      value: noteTelegramNetworkHealthy,
+      configurable: true,
+    });
+  }
   bot.api.config.use(botRuntime.apiThrottler());
   // Catch all errors from bot middleware to prevent unhandled rejections
   bot.catch((err) => {
@@ -483,7 +607,11 @@ export function createTelegramBot(opts: TelegramBotOptions) {
         threadParams as Parameters<typeof bot.api.sendChatAction>[2],
       ),
     logger: (message) => logVerbose(`telegram: ${message}`),
+    onRecoverableNetworkFailure: opts.onRecoverableSendChatActionNetworkFailure,
   });
+  noteTelegramNetworkHealthy = () => {
+    sendChatActionHandler.noteNetworkHealthy();
+  };
 
   const processMessage = createTelegramMessageProcessor({
     bot,

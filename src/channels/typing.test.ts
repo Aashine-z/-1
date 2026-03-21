@@ -141,6 +141,26 @@ describe("createTypingCallbacks", () => {
     });
   });
 
+  it("does not reset a tripped breaker on later reply chunks", async () => {
+    await withFakeTimers(async () => {
+      const { start, onStartError, callbacks } = createTypingHarness({
+        start: vi.fn().mockRejectedValue(new Error("gone")),
+        maxConsecutiveFailures: 1,
+      });
+
+      await callbacks.onReplyStart();
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(onStartError).toHaveBeenCalledTimes(1);
+
+      await callbacks.onReplyStart();
+      await callbacks.onReplyStart();
+      await vi.advanceTimersByTimeAsync(9_000);
+
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(onStartError).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("resets failure counter after a successful keepalive tick", async () => {
     await withFakeTimers(async () => {
       let callCount = 0;
@@ -211,6 +231,37 @@ describe("createTypingCallbacks", () => {
         expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("TTL exceeded"));
 
         consoleWarn.mockRestore();
+      });
+    });
+
+    it("does not restart keepalive when TTL fires during the first start", async () => {
+      await withFakeTimers(async () => {
+        let resolveStart: (() => void) | undefined;
+        const firstStart = new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        });
+        const start = vi
+          .fn<() => Promise<void>>()
+          .mockReturnValueOnce(firstStart)
+          .mockResolvedValue(undefined);
+        const { stop, callbacks } = createTypingHarness({
+          start,
+          maxDurationMs: 10_000,
+        });
+
+        const firstOnReplyStart = callbacks.onReplyStart();
+        await flushMicrotasks();
+        expect(start).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await flushMicrotasks();
+        expect(stop).toHaveBeenCalledTimes(1);
+
+        resolveStart?.();
+        await firstOnReplyStart;
+
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(start).toHaveBeenCalledTimes(1);
       });
     });
 
