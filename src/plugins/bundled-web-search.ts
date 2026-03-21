@@ -37,9 +37,16 @@ function listBundledWebSearchPluginRegistrations() {
 
 function loadBundledWebSearchPluginIds(): string[] {
   if (!bundledWebSearchPluginIdsCache) {
-    bundledWebSearchPluginIdsCache = listBundledWebSearchPluginRegistrations()
-      .map(({ plugin }) => plugin.id)
-      .toSorted((left, right) => left.localeCompare(right));
+    // Use static list of known plugin IDs to avoid loading plugins at startup
+    bundledWebSearchPluginIdsCache = [
+      "brave",
+      "firecrawl",
+      "google",
+      "moonshot",
+      "perplexity",
+      "tavily",
+      "xai",
+    ].toSorted((left, right) => left.localeCompare(right));
   }
   return bundledWebSearchPluginIdsCache;
 }
