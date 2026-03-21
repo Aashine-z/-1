@@ -127,6 +127,8 @@ export async function dispatchReplyFromConfig(params: {
   dispatcher: ReplyDispatcher;
   replyOptions?: Omit<GetReplyOptions, "onToolResult" | "onBlockReply">;
   replyResolver?: typeof getReplyFromConfig;
+  /** Optional config override passed to getReplyFromConfig (e.g. per-sender timezone). */
+  configOverride?: OpenClawConfig;
 }): Promise<DispatchFromConfigResult> {
   const { ctx, cfg, dispatcher } = params;
   const diagnosticsEnabled = isDiagnosticsEnabled(cfg);
@@ -609,7 +611,7 @@ export async function dispatchReplyFromConfig(params: {
           return run();
         },
       },
-      cfg,
+      params.configOverride ?? cfg,
     );
 
     if (ctx.AcpDispatchTailAfterReset === true) {
