@@ -59,4 +59,17 @@ describe("chat-model-ref helpers", () => {
       resolveServerChatModelValue("openrouter/anthropic/claude-sonnet-4-6", "openrouter"),
     ).toBe("openrouter/anthropic/claude-sonnet-4-6");
   });
+
+  it("qualifies slash-containing catalog model IDs with their provider", () => {
+    expect(
+      buildChatModelOption({
+        id: "moonshotai/Kimi-K2.5",
+        name: "Kimi K2.5",
+        provider: "together",
+      }),
+    ).toEqual({
+      value: "together/moonshotai/Kimi-K2.5",
+      label: "moonshotai/Kimi-K2.5 · together",
+    });
+  });
 });
