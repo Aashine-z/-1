@@ -146,7 +146,8 @@ function applyConfiguredProviderOverrides(params: {
           }
         : undefined,
     compat: configuredModel?.compat ?? discoveredModel.compat,
-  };
+    ...(configuredModel?.options != null ? { options: configuredModel.options } : {}),
+  } as Model<Api>;
 }
 
 export function buildInlineProviderModels(
@@ -275,6 +276,7 @@ export function resolveModelWithRegistry(params: {
   }
 
   const configuredModel = providerConfig?.models?.find((candidate) => candidate.id === modelId);
+  const fallbackModelOptions = configuredModel?.options ?? providerConfig?.models?.[0]?.options;
   const providerHeaders = sanitizeModelHeaders(providerConfig?.headers, {
     stripSecretRefMarkers: true,
   });
@@ -305,6 +307,7 @@ export function resolveModelWithRegistry(params: {
           DEFAULT_CONTEXT_TOKENS,
         headers:
           providerHeaders || modelHeaders ? { ...providerHeaders, ...modelHeaders } : undefined,
+        ...(fallbackModelOptions != null ? { options: fallbackModelOptions } : {}),
       } as Model<Api>,
     });
   }
