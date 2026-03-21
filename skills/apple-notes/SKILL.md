@@ -14,8 +14,7 @@ metadata:
             {
               "id": "brew",
               "kind": "brew",
-              "tap": "jacob-bayer/tap",
-              "formula": "memo",
+              "formula": "jacob-bayer/tap/memo",
               "bins": ["memo"],
               "label": "Install memo via Homebrew",
             },
