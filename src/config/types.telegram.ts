@@ -224,6 +224,8 @@ export type TelegramAccountConfig = {
   ackReaction?: string;
   /** Custom Telegram Bot API root URL (e.g. "https://my-proxy.example.com" or a local Bot API server). */
   apiRoot?: string;
+  /** Auto-rename DM forum topics on first message using LLM. Default: true. */
+  autoTopicLabel?: AutoTopicLabelConfig;
 };
 
 export type TelegramTopicConfig = {
@@ -265,6 +267,15 @@ export type TelegramGroupConfig = {
   disableAudioPreflight?: boolean;
 };
 
+/** Config for LLM-based auto-topic labeling. */
+export type AutoTopicLabelConfig =
+  | boolean
+  | {
+      enabled?: boolean;
+      /** Custom prompt for LLM-based topic naming. */
+      prompt?: string;
+    };
+
 export type TelegramDirectConfig = {
   /** Per-DM override for DM message policy (open|disabled|allowlist). */
   dmPolicy?: DmPolicy;
@@ -283,6 +294,8 @@ export type TelegramDirectConfig = {
   allowFrom?: Array<string | number>;
   /** Optional system prompt snippet for this DM. */
   systemPrompt?: string;
+  /** Auto-rename DM forum topics on first message using LLM. Default: true. */
+  autoTopicLabel?: AutoTopicLabelConfig;
 };
 
 export type TelegramConfig = {
