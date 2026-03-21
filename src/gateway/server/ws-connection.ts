@@ -206,7 +206,7 @@ export function attachGatewayWsConnectionHandler(params: AttachGatewayWsConnecti
 
     // Node.js HTTP agent loopback short connections close immediately with code 1000/1005
     const isNoisyNodeClientClose = (
-      userAgent: string | undefined,
+      _userAgent: string | undefined,
       remote: string | undefined,
       code: number | undefined,
     ) => Boolean(isLoopbackAddress(remote) && (code === 1000 || code === 1005));

@@ -3,7 +3,6 @@ import type {
   MiscMessageGenerationOptions,
   WAMessage,
   WAPresence,
-  proto,
 } from "@whiskeysockets/baileys";
 import { recordChannelActivity } from "openclaw/plugin-sdk/infra-runtime";
 import { toWhatsappJid } from "openclaw/plugin-sdk/text-runtime";
