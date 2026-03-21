@@ -791,7 +791,7 @@ describe("createFollowupRunner messaging tool dedupe", () => {
     });
 
     const runner = createFollowupRunner({
-      opts: { onBlockReply: createAsyncReplySpy() },
+      opts: { onBlockReply: vi.fn(async () => {}) },
       typing: createMockTypingController(),
       typingMode: "instant",
       defaultModel: "anthropic/claude-opus-4-5",
