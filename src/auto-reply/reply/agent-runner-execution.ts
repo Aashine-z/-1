@@ -708,10 +708,7 @@ export async function runAgentTurnWithFallback(params: {
   // suppression, and usage/model metadata updates.
   if (runResult) {
     const hasNonErrorContent = runResult.payloads?.some(
-      (p) =>
-        !p.isError &&
-        !p.isReasoning &&
-        (p.text?.trim() || (p.mediaUrls?.length ?? 0) > 0),
+      (p) => !p.isError && !p.isReasoning && resolveSendableOutboundReplyParts(p).hasContent,
     );
     if (!hasNonErrorContent) {
       const metaErrorMsg = finalEmbeddedError?.message ?? "";
