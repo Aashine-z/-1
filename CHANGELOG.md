@@ -6,7 +6,7 @@ Docs: https://docs.openclaw.ai
 
 ### Changes
 
-- **CLI/Gateway**: increase `gateway probe` default timeout from 3000ms to 5000ms to accommodate WSL2 loopback latency, fixing handshake timeout failures on WSL2 environments. (#51879)
+- **CLI/Gateway**: increase `gateway probe` default timeout from 3000ms to 5000ms, fixing handshake timeout failures on WSL2 loopback and other high-latency environments. (#51879)
 - Models/Anthropic Vertex: add core `anthropic-vertex` provider support for Claude via Google Vertex AI, including GCP auth/discovery and main run-path routing. (#43356) Thanks @sallyom and @yossiovadia.
 - Commands/btw: add `/btw` side questions for quick tool-less answers about the current session without changing future session context, with dismissible in-session TUI answers and explicit BTW replies on external channels. (#45444) Thanks @ngutman.
 - Gateway/docs: clarify that empty URL input allowlists are treated as unset, document `allowUrl: false` as the deny-all switch, and add regression coverage for the normalization path.
