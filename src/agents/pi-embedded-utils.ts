@@ -4,48 +4,35 @@ import { extractTextFromChatContent } from "../shared/chat-content.js";
 import { stripReasoningTagsFromText } from "../shared/text/reasoning-tags.js";
 import { sanitizeUserFacingText } from "./pi-embedded-helpers.js";
 import { formatToolDetail, resolveToolDisplay } from "./tool-display.js";
+import { normalizeToolName } from "./tool-policy-shared.js";
 
 export function isAssistantMessage(msg: AgentMessage | undefined): msg is AssistantMessage {
   return msg?.role === "assistant";
 }
 
+// Share these robust regex patterns across the module.
+// Support both paired <invoke>...</invoke> and self-closing <invoke /> forms.
+const MINIMAX_INVOKE_RE = /<invoke\b([^>]*?)(?:\/>|>([\s\S]*?)<\/invoke>)/gi;
+const MINIMAX_MARKER_RE = /<\/?minimax:tool_call>/gi;
+const MINIMAX_PARAM_RE = /<parameter\b[^>]*name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/parameter>/gi;
+
 /**
  * Strip malformed Minimax tool invocations that leak into text content.
- * Minimax sometimes embeds tool calls as XML in text blocks instead of
- * proper structured tool calls. This removes:
- * - <invoke name="...">...</invoke> blocks
- * - </minimax:tool_call> closing tags
  */
 export function stripMinimaxToolCallXml(text: string): string {
-  if (!text) {
-    return text;
-  }
-  if (!/minimax:tool_call/i.test(text)) {
+  if (!text || !/minimax:tool_call/i.test(text)) {
     return text;
   }
 
-  // Remove <invoke ...>...</invoke> blocks (non-greedy to handle multiple).
-  let cleaned = text.replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, "");
-
-  // Remove stray minimax tool tags.
-  cleaned = cleaned.replace(/<\/?minimax:tool_call>/gi, "");
+  let cleaned = text.replace(MINIMAX_INVOKE_RE, "");
+  cleaned = cleaned.replace(MINIMAX_MARKER_RE, "");
 
   return cleaned;
 }
 
 /**
  * Strip model control tokens leaked into assistant text output.
- *
- * Models like GLM-5 and DeepSeek sometimes emit internal delimiter tokens
- * (e.g. `<|assistant|>`, `<|tool_call_result_begin|>`, `<｜begin▁of▁sentence｜>`)
- * in their responses. These use the universal `<|...|>` convention (ASCII or
- * full-width pipe variants) and should never reach end users.
- *
- * This is a provider bug — no upstream fix tracked yet.
- * Remove this function when upstream providers stop leaking tokens.
- * @see https://github.com/openclaw/openclaw/issues/40020
  */
-// Match both ASCII pipe <|...|> and full-width pipe <｜...｜> (U+FF5C) variants.
 const MODEL_SPECIAL_TOKEN_RE = /<[|｜][^|｜]*[|｜]>/g;
 
 export function stripModelSpecialTokens(text: string): string {
@@ -56,14 +43,11 @@ export function stripModelSpecialTokens(text: string): string {
     return text;
   }
   MODEL_SPECIAL_TOKEN_RE.lastIndex = 0;
-  return text.replace(MODEL_SPECIAL_TOKEN_RE, " ").replace(/  +/g, " ").trim();
+  return text.replace(MODEL_SPECIAL_TOKEN_RE, " ").trim();
 }
 
 /**
- * Strip downgraded tool call text representations that leak into text content.
- * When replaying history to Gemini, tool calls without `thought_signature` are
- * downgraded to text blocks like `[Tool Call: name (ID: ...)]`. These should
- * not be shown to users.
+ * Strip downgraded tool call text representations.
  */
 export function stripDowngradedToolCallText(text: string): string {
   if (!text) {
@@ -212,13 +196,8 @@ export function stripDowngradedToolCallText(text: string): string {
     return result;
   };
 
-  // Remove [Tool Call: name (ID: ...)] blocks and their Arguments.
   let cleaned = stripToolCalls(text);
-
-  // Remove [Tool Result for ID ...] blocks and their content.
   cleaned = cleaned.replace(/\[Tool Result for ID[^\]]*\]\n?[\s\S]*?(?=\n*\[Tool |\n*$)/gi, "");
-
-  // Remove [Historical context: ...] markers (self-contained within brackets).
   cleaned = cleaned.replace(/\[Historical context:[^\]]*\]\n?/gi, "");
 
   return cleaned.trim();
@@ -226,8 +205,6 @@ export function stripDowngradedToolCallText(text: string): string {
 
 /**
  * Strip thinking tags and their content from text.
- * This is a safety net for cases where the model outputs <think> tags
- * that slip through other filtering mechanisms.
  */
 export function stripThinkingTagsFromText(text: string): string {
   return stripReasoningTagsFromText(text, { mode: "strict", trim: "both" });
@@ -243,10 +220,6 @@ export function extractAssistantText(msg: AssistantMessage): string {
       joinWith: "\n",
       normalizeText: (text) => text.trim(),
     }) ?? "";
-  // Only apply keyword-based error rewrites when the assistant message is actually an error.
-  // Otherwise normal prose that *mentions* errors (e.g. "context overflow") can get clobbered.
-  // Gate on stopReason only — a non-error response with an errorMessage set (e.g. from a
-  // background tool failure) should not have its content rewritten (#13935).
   const errorContext = msg.stopReason === "error";
   return sanitizeUserFacingText(extracted, { errorContext });
 }
@@ -275,10 +248,6 @@ export function formatReasoningMessage(text: string): string {
   if (!trimmed) {
     return "";
   }
-  // Show reasoning in italics (cursive) for markdown-friendly surfaces (Discord, etc.).
-  // Keep the plain "Reasoning:" prefix so existing parsing/detection keeps working.
-  // Note: Underscore markdown cannot span multiple lines on Telegram, so we wrap
-  // each non-empty line separately.
   const italicLines = trimmed
     .split("\n")
     .map((line) => (line ? `_${line}_` : line))
@@ -291,18 +260,15 @@ type ThinkTaggedSplitBlock =
   | { type: "text"; text: string };
 
 export function splitThinkingTaggedText(text: string): ThinkTaggedSplitBlock[] | null {
-  const trimmedStart = text.trimStart();
-  // Avoid false positives: only treat it as structured thinking when it begins
-  // with a think tag (common for local/OpenAI-compat providers that emulate
-  // reasoning blocks via tags).
-  if (!trimmedStart.startsWith("<")) {
-    return null;
-  }
   const openRe = /<\s*(?:think(?:ing)?|thought|antthinking)\s*>/i;
   const closeRe = /<\s*\/\s*(?:think(?:ing)?|thought|antthinking)\s*>/i;
-  if (!openRe.test(trimmedStart)) {
+
+  if (!openRe.test(text)) {
     return null;
   }
+  // NOTE: We used to support unclosed tags here for streams, but Codex pointed out
+  // that it causes regressions where bare strings like "<think>..." become
+  // hidden reasoning. We now require strict closure for block promotion.
   if (!closeRe.test(text)) {
     return null;
   }
@@ -313,33 +279,22 @@ export function splitThinkingTaggedText(text: string): ThinkTaggedSplitBlock[] |
   let thinkingStart = 0;
   const blocks: ThinkTaggedSplitBlock[] = [];
 
-  const pushText = (value: string) => {
-    if (!value) {
-      return;
-    }
-    blocks.push({ type: "text", text: value });
-  };
-  const pushThinking = (value: string) => {
-    const cleaned = value.trim();
-    if (!cleaned) {
-      return;
-    }
-    blocks.push({ type: "thinking", thinking: cleaned });
-  };
-
   for (const match of text.matchAll(scanRe)) {
     const index = match.index ?? 0;
     const isClose = Boolean(match[1]?.includes("/"));
 
     if (!inThinking && !isClose) {
-      pushText(text.slice(cursor, index));
+      const prose = text.slice(cursor, index);
+      if (prose) {
+        blocks.push({ type: "text", text: prose });
+      }
       thinkingStart = index + match[0].length;
       inThinking = true;
       continue;
     }
 
     if (inThinking && isClose) {
-      pushThinking(text.slice(thinkingStart, index));
+      blocks.push({ type: "thinking", thinking: text.slice(thinkingStart, index).trim() });
       cursor = index + match[0].length;
       inThinking = false;
     }
@@ -347,21 +302,44 @@ export function splitThinkingTaggedText(text: string): ThinkTaggedSplitBlock[] |
 
   if (inThinking) {
     return null;
-  }
-  pushText(text.slice(cursor));
+  } // Must be closed
 
-  const hasThinking = blocks.some((b) => b.type === "thinking");
-  if (!hasThinking) {
-    return null;
+  if (cursor < text.length) {
+    blocks.push({ type: "text", text: text.slice(cursor) });
   }
-  return blocks;
+
+  return blocks.length > 0 ? blocks : null;
 }
 
 export function promoteThinkingTagsToBlocks(message: AssistantMessage): void {
-  if (!Array.isArray(message.content)) {
+  if (!message) {
     return;
   }
-  const hasThinkingBlock = message.content.some(
+
+  const originalContent = message.content;
+
+  // Handle string-form assistant content
+  if (typeof originalContent === "string") {
+    const split = splitThinkingTaggedText(originalContent);
+    if (!split) {
+      return;
+    }
+    const next: AssistantMessage["content"] = [];
+    for (const part of split) {
+      if (part.type === "thinking") {
+        next.push({ type: "thinking", thinking: part.thinking });
+      } else {
+        next.push({ type: "text", text: part.text });
+      }
+    }
+    message.content = next;
+    return;
+  }
+
+  if (!Array.isArray(originalContent)) {
+    return;
+  }
+  const hasThinkingBlock = originalContent.some(
     (block) => block && typeof block === "object" && block.type === "thinking",
   );
   if (hasThinkingBlock) {
@@ -371,12 +349,8 @@ export function promoteThinkingTagsToBlocks(message: AssistantMessage): void {
   const next: AssistantMessage["content"] = [];
   let changed = false;
 
-  for (const block of message.content) {
-    if (!block || typeof block !== "object" || !("type" in block)) {
-      next.push(block);
-      continue;
-    }
-    if (block.type !== "text") {
+  for (const block of originalContent) {
+    if (block?.type !== "text") {
       next.push(block);
       continue;
     }
@@ -389,19 +363,15 @@ export function promoteThinkingTagsToBlocks(message: AssistantMessage): void {
     for (const part of split) {
       if (part.type === "thinking") {
         next.push({ type: "thinking", thinking: part.thinking });
-      } else if (part.type === "text") {
-        const cleaned = part.text.trimStart();
-        if (cleaned) {
-          next.push({ type: "text", text: cleaned });
-        }
+      } else {
+        next.push(part);
       }
     }
   }
 
-  if (!changed) {
-    return;
+  if (changed) {
+    message.content = next;
   }
-  message.content = next;
 }
 
 export function extractThinkingFromTaggedText(text: string): string {
@@ -441,10 +411,13 @@ export function extractThinkingFromTaggedStream(text: string): string {
   }
   const closeMatches = [...text.matchAll(closeRe)];
   const lastOpen = openMatches[openMatches.length - 1];
-  const lastClose = closeMatches[closeMatches.length - 1];
-  if (lastClose && (lastClose.index ?? -1) > (lastOpen.index ?? -1)) {
+
+  // Find the last closing tag that appears AFTER the last opening tag.
+  const lastClose = closeMatches.toReversed().find((m) => (m.index ?? -1) > (lastOpen.index ?? -1));
+  if (lastClose) {
     return closed;
   }
+
   const start = (lastOpen.index ?? 0) + lastOpen[0].length;
   return text.slice(start).trim();
 }
@@ -452,4 +425,328 @@ export function extractThinkingFromTaggedStream(text: string): string {
 export function inferToolMetaFromArgs(toolName: string, args: unknown): string | undefined {
   const display = resolveToolDisplay({ name: toolName, args });
   return formatToolDetail(display);
+}
+
+/**
+ * Basic XML entity unescaper for common and numeric entities.
+ */
+export function unescapeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (match, dec) => {
+      const code = parseInt(dec, 10);
+      if (code >= 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          /* Fallback */
+        }
+      }
+      return match;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex) => {
+      const code = parseInt(hex, 16);
+      if (code >= 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          /* Fallback */
+        }
+      }
+      return match;
+    })
+    .replace(/&amp;/g, "&"); // Handle &amp; last to avoid double-decoding
+}
+
+/**
+ * Parse a raw XML parameter value into its appropriate type.
+ */
+export function parseXmlParameterValue(value: string): unknown {
+  if (value === undefined) {
+    return {};
+  } // For self-closing invoke with no params
+
+  const unescaped = unescapeXmlEntities(value);
+  const trimmed = unescaped.trim();
+
+  if (trimmed === "true") {
+    return true;
+  }
+  if (trimmed === "false") {
+    return false;
+  }
+
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      // Fallback
+    }
+  }
+
+  return unescaped;
+}
+
+type MinimaxToolCallSplitBlock =
+  | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "text"; text: string };
+
+/**
+ * Split text content into text blocks and toolCall blocks by parsing
+ * MiniMax-specific <minimax:tool_call> XML structures.
+ */
+export function splitMinimaxToolCalls(text: string): MinimaxToolCallSplitBlock[] | null {
+  if (!text || !/minimax:tool_call/i.test(text)) {
+    return null;
+  }
+
+  // Find all MiniMax wrapper tags to determine valid promotion ranges.
+  const wrapperRe = /<minimax:tool_call>([\s\S]*?)<\/minimax:tool_call>|<\/minimax:tool_call>/gi;
+
+  const blocks: MinimaxToolCallSplitBlock[] = [];
+  let cursor = 0;
+  let hasToolCall = false;
+
+  for (const match of text.matchAll(wrapperRe)) {
+    const index = match.index ?? 0;
+    const [fullMatch, innerContent] = match;
+
+    // Push preceding text prose (this is safely outside any wrapper)
+    if (index > cursor) {
+      const prose = text.slice(cursor, index);
+      if (prose) {
+        blocks.push({ type: "text", text: prose });
+      }
+    }
+
+    const isExplicitWrapper = innerContent !== undefined;
+
+    // Case B: Malformed closing tag fallback.
+    // If it's a isolated </minimax:tool_call>, we look for IMMEDIATELY preceding <invoke> tags.
+    if (!isExplicitWrapper && blocks.length > 0) {
+      const lastBlock = blocks[blocks.length - 1];
+      if (lastBlock.type === "text" && /<invoke\b/i.test(lastBlock.text)) {
+        const lastText = lastBlock.text;
+
+        // Find ALL invokes in the last text block.
+        const matchedInvokes = Array.from(lastText.matchAll(MINIMAX_INVOKE_RE));
+
+        if (matchedInvokes.length > 0) {
+          const lastInvoke = matchedInvokes[matchedInvokes.length - 1];
+          const trailingProse = lastText.slice((lastInvoke.index ?? 0) + lastInvoke[0].length);
+
+          if (!trailingProse.trim()) {
+            let lastProcessedIdx = 0;
+            blocks.pop(); // Replace the last block with split parts
+
+            for (const iMatch of matchedInvokes) {
+              const iIndex = iMatch.index ?? 0;
+              const [iFullMatch, attributes, invokeBody] = iMatch;
+
+              if (iIndex > lastProcessedIdx) {
+                const subProse = lastText.slice(lastProcessedIdx, iIndex);
+                if (subProse) {
+                  blocks.push({ type: "text", text: subProse });
+                }
+              }
+
+              const nameMatch = /\bname=["']([^"']+)["']/i.exec(attributes);
+              const toolName = nameMatch ? nameMatch[1] : undefined;
+              if (toolName) {
+                const args: Record<string, unknown> = {};
+                if (invokeBody) {
+                  for (const pMatch of invokeBody.matchAll(MINIMAX_PARAM_RE)) {
+                    const [, pName, pValue] = pMatch;
+                    args[pName] = parseXmlParameterValue(pValue);
+                  }
+                }
+                blocks.push({
+                  type: "toolCall",
+                  id: `mc_mm_fb_${blocks.length}_${normalizeToolName(toolName)}`,
+                  name: normalizeToolName(toolName),
+                  arguments: args,
+                });
+                hasToolCall = true;
+              }
+              lastProcessedIdx = iIndex + iFullMatch.length;
+            }
+
+            if (lastProcessedIdx < lastText.length) {
+              const finalSubProse = lastText.slice(lastProcessedIdx);
+              if (finalSubProse) {
+                blocks.push({ type: "text", text: finalSubProse });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Case A: Explicit <minimax:tool_call> inner content.
+    if (isExplicitWrapper && innerContent) {
+      let innerCursor = 0;
+      for (const iMatch of innerContent.matchAll(MINIMAX_INVOKE_RE)) {
+        const iIndex = iMatch.index ?? 0;
+        const [iFullMatch, attributes, invokeBody] = iMatch;
+
+        if (iIndex > innerCursor) {
+          const innerProse = innerContent.slice(innerCursor, iIndex);
+          if (innerProse) {
+            blocks.push({ type: "text", text: innerProse });
+          }
+        }
+
+        const nameMatch = /\bname=["']([^"']+)["']/i.exec(attributes);
+        const toolName = nameMatch ? nameMatch[1] : undefined;
+        if (toolName) {
+          const args: Record<string, unknown> = {};
+          if (invokeBody) {
+            for (const pMatch of invokeBody.matchAll(MINIMAX_PARAM_RE)) {
+              const [, pName, pValue] = pMatch;
+              args[pName] = parseXmlParameterValue(pValue);
+            }
+          }
+          blocks.push({
+            type: "toolCall",
+            id: `mc_mm_${blocks.length}_${normalizeToolName(toolName)}`,
+            name: normalizeToolName(toolName),
+            arguments: args,
+          });
+          hasToolCall = true;
+        }
+        innerCursor = iIndex + iFullMatch.length;
+      }
+      if (innerCursor < innerContent.length) {
+        const remainingInnerProse = innerContent.slice(innerCursor);
+        if (remainingInnerProse) {
+          blocks.push({ type: "text", text: remainingInnerProse });
+        }
+      }
+    }
+
+    cursor = index + fullMatch.length;
+  }
+
+  if (!hasToolCall) {
+    return null;
+  }
+  if (cursor < text.length) {
+    blocks.push({ type: "text", text: text.slice(cursor) });
+  }
+
+  return blocks;
+}
+
+/**
+ * Scan assistant message content for MiniMax-specific XML tool calls.
+ */
+export function promoteMinimaxToolCallsToBlocks(message: AssistantMessage): void {
+  if (!message) {
+    return;
+  }
+
+  const messageContent: unknown = message.content;
+
+  // Handle string-form assistant content by converting it to a block array first.
+  if (typeof messageContent === "string") {
+    if (!messageContent.toLowerCase().includes("minimax:tool_call")) {
+      return;
+    }
+
+    // IMPORTANT: First promote thinking tags while it's still a single string.
+    // This handles cases where XML is nested inside <think> tags.
+    promoteThinkingTagsToBlocks(message);
+
+    // If it was promoted to blocks, we continue with the array-based logic below.
+    // If it's still a string (e.g. no think tags), we split it manually here.
+    if (typeof message.content !== "string") {
+      promoteMinimaxToolCallsToBlocks(message);
+      return;
+    }
+
+    const split = splitMinimaxToolCalls(messageContent);
+    if (!split) {
+      return;
+    }
+    const next: AssistantMessage["content"] = [];
+    for (const part of split) {
+      if (part.type === "toolCall") {
+        next.push({
+          type: "toolCall",
+          id: part.id,
+          name: part.name,
+          arguments: part.arguments,
+        } as unknown as AssistantMessage["content"][number]);
+      } else {
+        next.push({ type: "text", text: part.text });
+      }
+    }
+    message.content = next;
+    return;
+  }
+
+  if (!Array.isArray(messageContent)) {
+    return;
+  }
+
+  const next: AssistantMessage["content"] = [];
+  let changed = false;
+
+  for (const block of messageContent) {
+    if (!block || typeof block !== "object") {
+      next.push(block);
+      continue;
+    }
+
+    const type = block.type as string;
+    // Handle both text and thinking blocks as sources for XML tool calls.
+    const textValue =
+      type === "text"
+        ? (block as { text: string }).text
+        : type === "thinking"
+          ? (block as { thinking: string }).thinking
+          : null;
+
+    if (typeof textValue !== "string") {
+      next.push(block);
+      continue;
+    }
+
+    const split = splitMinimaxToolCalls(textValue);
+    if (!split) {
+      next.push(block);
+      continue;
+    }
+
+    changed = true;
+    for (const part of split) {
+      if (part.type === "toolCall") {
+        next.push({
+          type: "toolCall",
+          id: part.id,
+          name: part.name,
+          arguments: part.arguments,
+        } as unknown as AssistantMessage["content"][number]);
+      } else {
+        if (type === "thinking") {
+          next.push({
+            type: "thinking",
+            thinking: part.text,
+          } as unknown as AssistantMessage["content"][number]);
+        } else {
+          next.push({ type: "text", text: part.text });
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    message.content = next;
+  }
 }
