@@ -167,6 +167,15 @@ export function renderChatSessionSelect(state: AppViewState) {
           )}
         </select>
       </label>
+      <button
+        class="chat-controls__new-chat"
+        title="New chat session"
+        aria-label="New chat session"
+        ?disabled=${!state.connected || Boolean(state.chatRunId) || state.newChatSessionPending}
+        @click=${() => createNewChatSession(state)}
+      >
+        ${icons.plus}
+      </button>
       ${modelSelect}
     </div>
   `;
@@ -510,6 +519,49 @@ export function switchChatSession(state: AppViewState, nextSessionKey: string) {
   );
   void loadChatHistory(state as unknown as ChatState);
   void refreshSessionOptions(state);
+}
+
+async function createNewChatSession(state: AppViewState) {
+  const client = (state as unknown as OpenClawApp).client;
+  if (!client || !state.connected) {
+    return;
+  }
+  // Prevent concurrent invocations while the RPC is in-flight
+  if (state.newChatSessionPending) {
+    return;
+  }
+  // window.prompt returns null when cancelled — treat as explicit cancel, not an error
+  const raw = window.prompt("Session name (optional):");
+  if (raw === null) {
+    return;
+  }
+  const label = raw.trim() || undefined;
+  // Resolve the current agent ID from the active session key
+  const parsed = parseAgentSessionKey(state.sessionKey);
+  const agentId = parsed?.agentId ?? state.agentsList?.defaultId ?? "main";
+  const originSessionKey = state.sessionKey;
+  state.newChatSessionPending = true;
+  state.lastError = null;
+  try {
+    const result = await client.request<{ ok: boolean; key: string }>("sessions.create", {
+      agentId,
+      ...(label ? { label } : {}),
+    });
+    if (result?.key) {
+      if (state.sessionKey === originSessionKey) {
+        switchChatSession(state, result.key);
+      } else {
+        void refreshSessionOptions(state);
+      }
+    } else {
+      state.lastError = "Session was created but no session key was returned.";
+      void refreshSessionOptions(state);
+    }
+  } catch (err) {
+    state.lastError = String(err);
+  } finally {
+    state.newChatSessionPending = false;
+  }
 }
 
 async function refreshSessionOptions(state: AppViewState) {
