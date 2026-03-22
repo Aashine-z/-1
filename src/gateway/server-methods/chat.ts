@@ -10,6 +10,8 @@ import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.j
 import type { MsgContext } from "../../auto-reply/templating.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import type { ReplyPayload } from "../../auto-reply/types.js";
+import { createReplyPrefixOptions } from "../../channels/reply-prefix.js";
+import { resolveAgentModelPrimaryValue } from "../../config/model-input.js";
 import { resolveSessionFilePath } from "../../config/sessions.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
 import { type SavedMedia, saveMediaBuffer } from "../../media/store.js";
@@ -1303,8 +1305,70 @@ export const chatHandlers: GatewayRequestHandlers = {
         return;
       }
     }
+
     const rawSessionKey = p.sessionKey;
     const { cfg, entry, canonicalKey: sessionKey } = loadSessionEntry(rawSessionKey);
+
+    // When images are detected, switch to the configured image model.
+    // This ensures non-vision models don't fail when users send images via Dashboard.
+    let imageModelOverride: string | undefined;
+    let imageModelFallbacks: string[] | undefined;
+    if (parsedImages.length > 0) {
+      const imageModelConfig = cfg.agents?.defaults?.imageModel;
+      const imageModelPrimary = resolveAgentModelPrimaryValue(imageModelConfig);
+      if (imageModelPrimary) {
+        // Check if user has a stored model override that is already an image model
+        // If so, respect user's choice and don't switch
+        const sessionModelOverride = entry?.modelOverride;
+        const sessionProviderOverride = entry?.providerOverride;
+        if (sessionModelOverride) {
+          // Collect all image model keys for checking
+          const imageModelKeys = new Set<string>();
+          if (imageModelPrimary) {
+            imageModelKeys.add(imageModelPrimary);
+          }
+          if (typeof imageModelConfig === "object" && Array.isArray(imageModelConfig.fallbacks)) {
+            for (const fb of imageModelConfig.fallbacks) {
+              if (fb?.trim()) {
+                imageModelKeys.add(fb.trim());
+              }
+            }
+          }
+          // Check if user's stored model is an image model
+          const userModelKey = sessionProviderOverride
+            ? `${sessionProviderOverride}/${sessionModelOverride}`
+            : sessionModelOverride;
+          if (imageModelKeys.has(userModelKey) || imageModelKeys.has(sessionModelOverride)) {
+            context.logGateway.info(
+              `[image-model-switch] User's stored model ${userModelKey} is already an image model, respecting user choice`,
+            );
+            // Don't set imageModelOverride, let user's choice take precedence
+          } else {
+            // User's stored model is not an image model, switch to imageModel
+            imageModelOverride = imageModelPrimary;
+            if (typeof imageModelConfig === "object" && Array.isArray(imageModelConfig.fallbacks)) {
+              imageModelFallbacks = imageModelConfig.fallbacks;
+            } else {
+              imageModelFallbacks = [];
+            }
+            context.logGateway.info(
+              `[image-model-switch] Detected ${parsedImages.length} image(s), switching to model: ${imageModelOverride}${imageModelFallbacks && imageModelFallbacks.length > 0 ? ` with ${imageModelFallbacks.length} fallback(s)` : " (no fallbacks)"}`,
+            );
+          }
+        } else {
+          // No stored override, switch to imageModel
+          imageModelOverride = imageModelPrimary;
+          if (typeof imageModelConfig === "object" && Array.isArray(imageModelConfig.fallbacks)) {
+            imageModelFallbacks = imageModelConfig.fallbacks;
+          } else {
+            imageModelFallbacks = [];
+          }
+          context.logGateway.info(
+            `[image-model-switch] Detected ${parsedImages.length} image(s), switching to model: ${imageModelOverride}${imageModelFallbacks && imageModelFallbacks.length > 0 ? ` with ${imageModelFallbacks.length} fallback(s)` : " (no fallbacks)"}`,
+          );
+        }
+      }
+    }
     const timeoutMs = resolveAgentTimeoutMs({
       cfg,
       overrideMs: p.timeoutMs,
@@ -1526,6 +1590,8 @@ export const chatHandlers: GatewayRequestHandlers = {
           runId: clientRunId,
           abortSignal: abortController.signal,
           images: parsedImages.length > 0 ? parsedImages : undefined,
+          modelOverride: imageModelOverride,
+          modelOverrideFallbacks: imageModelFallbacks,
           onAgentRunStart: (runId) => {
             agentRunStarted = true;
             void emitUserTranscriptUpdate();
