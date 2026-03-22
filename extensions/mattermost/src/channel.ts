@@ -212,10 +212,11 @@ const mattermostMessageActions: ChannelMessageActionAdapter = {
     const implicitReplyToId =
       isSameChannel && replyToModeAllowsThread ? sessionThreadTs : undefined;
     const replyToId = readMattermostReplyToId(params) ?? implicitReplyToId;
-    // For replyToMode=first: flip hasRepliedRef after the first implicit thread send so
-    // subsequent tool sends in the same turn go to the channel root (mirrors Slack behavior).
+    // For replyToMode=first: flip hasRepliedRef after any threaded send (implicit or
+    // explicit) so subsequent tool sends in the same turn go to the channel root.
+    // This covers both implicit fallback and explicit replyTo/replyToId params.
     if (
-      implicitReplyToId !== undefined &&
+      replyToId !== undefined &&
       toolContext?.replyToMode === "first" &&
       toolContext.hasRepliedRef !== undefined
     ) {
