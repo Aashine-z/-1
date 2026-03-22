@@ -88,10 +88,7 @@ export function isExecCompletionEvent(evt: string): boolean {
   // "exec finished" — emitExecSystemEvent (gateway/node approval path)
   // "Exec completed/failed/killed (" — maybeNotifyOnExit (backgrounded allowlisted commands)
   // Anchored to the parenthesised format to avoid false positives in free-form cron text
-  return (
-    lower.includes("exec finished") ||
-    /exec (?:completed|failed|killed) \(/.test(lower)
-  );
+  return lower.includes("exec finished") || /exec (?:completed|failed|killed) \(/.test(lower);
 }
 
 // Returns true when a system event should be treated as real cron reminder content.

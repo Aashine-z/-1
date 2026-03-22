@@ -351,7 +351,9 @@ export function resolveHeartbeatDeliveryTarget(params: {
   }
 
   const sessionChatTypeHint =
-    target === "last" && (forcedToLast || !heartbeat?.to) ? normalizeChatType(entry?.chatType) : undefined;
+    target === "last" && (forcedToLast || !heartbeat?.to)
+      ? normalizeChatType(entry?.chatType)
+      : undefined;
   const deliveryChatType = resolveHeartbeatDeliveryChatType({
     channel: resolvedTarget.channel,
     to: resolved.to,
