@@ -570,6 +570,7 @@ export const registerTelegramHandlers = ({
       msg: effectivePrimary.msg,
       allMedia,
       storeAllowFrom,
+      receivedAtMs: Date.now(),
       debounceKey,
       debounceLane: effectivePrimary.debounceLane,
       botUsername: effectivePrimary.ctx.me?.username,
