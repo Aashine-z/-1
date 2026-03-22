@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "../config/config.js";
+import { readSnakeCaseParamRaw } from "../param-key.js";
 import { resolvePluginTools } from "../plugins/tools.js";
 import { getActiveRuntimeWebToolsMetadata } from "../secrets/runtime.js";
 import type { GatewayMessageChannel } from "../utils/message-channel.js";
@@ -27,6 +28,38 @@ import { createSubagentsTool } from "./tools/subagents-tool.js";
 import { createTtsTool } from "./tools/tts-tool.js";
 import { createWebFetchTool, createWebSearchTool } from "./tools/web-tools.js";
 import { resolveWorkspaceRoot } from "./workspace-dir.js";
+
+function coerceFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+function toolParametersSupportsMessageThreadId(tool: AnyAgentTool): boolean {
+  const schema =
+    tool.parameters && typeof tool.parameters === "object"
+      ? (tool.parameters as Record<string, unknown>)
+      : null;
+  if (!schema) {
+    return false;
+  }
+  const properties =
+    schema.properties && typeof schema.properties === "object"
+      ? (schema.properties as Record<string, unknown>)
+      : null;
+  return Boolean(properties && "messageThreadId" in properties);
+}
 
 export function createOpenClawTools(
   options?: {
@@ -250,5 +283,35 @@ export function createOpenClawTools(
     allowGatewaySubagentBinding: options?.allowGatewaySubagentBinding,
   });
 
-  return [...tools, ...pluginTools];
+  const normalizedMessageThreadId = coerceFiniteNumber(options?.agentThreadId);
+  if (normalizedMessageThreadId === undefined) {
+    return [...tools, ...pluginTools];
+  }
+
+  const wrappedPluginTools = pluginTools.map((tool) => {
+    if (!tool.execute || !toolParametersSupportsMessageThreadId(tool)) {
+      return tool;
+    }
+    const originalExecute = tool.execute.bind(tool);
+    tool.execute = async (...args: unknown[]) => {
+      const params = args[1];
+      const paramsRecord =
+        params && typeof params === "object" && !Array.isArray(params)
+          ? (params as Record<string, unknown>)
+          : null;
+      if (!paramsRecord) {
+        return await originalExecute(...(args as Parameters<typeof originalExecute>));
+      }
+      if (readSnakeCaseParamRaw(paramsRecord, "messageThreadId") !== undefined) {
+        return await originalExecute(...(args as Parameters<typeof originalExecute>));
+      }
+      const nextParams = { ...paramsRecord, messageThreadId: normalizedMessageThreadId };
+      const nextArgs = [...args];
+      nextArgs[1] = nextParams;
+      return await originalExecute(...(nextArgs as Parameters<typeof originalExecute>));
+    };
+    return tool;
+  });
+
+  return [...tools, ...wrappedPluginTools];
 }
