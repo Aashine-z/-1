@@ -380,7 +380,7 @@ export const mattermostPlugin: ChannelPlugin<ResolvedMattermostAccount> = {
       const effectiveReplyToMode =
         configuredReplyToMode === "off" && threadTs != null ? "all" : configuredReplyToMode;
       return {
-        currentChannelId: context.To?.trim() || undefined,
+        currentChannelId: context.To?.trim().replace(/^mattermost:/i) || undefined,
         currentChannelProvider: "mattermost",
         currentThreadTs: threadTs,
         currentMessageId: context.CurrentMessageId,
