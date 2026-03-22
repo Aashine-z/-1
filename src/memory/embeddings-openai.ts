@@ -24,7 +24,9 @@ const OPENAI_MAX_INPUT_TOKENS: Record<string, number> = {
 export function normalizeOpenAiModel(model: string): string {
   return normalizeEmbeddingModelWithPrefixes({
     model,
-    defaultModel: DEFAULT_OPENAI_EMBEDDING_MODEL,
+    // Keep the literal here to avoid TDZ issues if this module is touched during
+    // circular initialization in test/runtime module graphs.
+    defaultModel: "text-embedding-3-small",
     prefixes: ["openai/"],
   });
 }
