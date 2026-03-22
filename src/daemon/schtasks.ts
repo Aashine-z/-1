@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createConfigIO } from "../config/config.js";
 import { isGatewayArgv } from "../infra/gateway-process-argv.js";
 import { findVerifiedGatewayListenerPidsOnPortSync } from "../infra/gateway-processes.js";
 import { inspectPortUsage } from "../infra/ports.js";
@@ -49,7 +50,29 @@ export function resolveTaskScriptPath(env: GatewayServiceEnv): string {
   }
   const scriptName = env.OPENCLAW_TASK_SCRIPT_NAME?.trim() || "gateway.cmd";
   const stateDir = resolveGatewayStateDir(env);
-  return path.join(stateDir, scriptName);
+  return /^[a-zA-Z]:[\\/]/.test(stateDir) || stateDir.startsWith("\\\\")
+    ? path.win32.join(stateDir, scriptName)
+    : path.join(stateDir, scriptName);
+}
+
+function resolveLegacyOsHomeTaskScriptPath(env: GatewayServiceEnv): string | null {
+  if (env.OPENCLAW_TASK_SCRIPT?.trim()) {
+    return null;
+  }
+  const legacyEnv: GatewayServiceEnv = { ...env };
+  delete legacyEnv.OPENCLAW_HOME;
+  delete legacyEnv.OPENCLAW_STATE_DIR;
+  delete legacyEnv.CLAWDBOT_STATE_DIR;
+  const legacyPath = resolveTaskScriptPath(legacyEnv);
+  const currentPath = resolveTaskScriptPath(env);
+  return path.resolve(legacyPath) === path.resolve(currentPath) ? null : legacyPath;
+}
+
+function resolveTaskScriptCandidates(env: GatewayServiceEnv): string[] {
+  const candidates = [resolveTaskScriptPath(env), resolveLegacyOsHomeTaskScriptPath(env)].filter(
+    (value): value is string => Boolean(value),
+  );
+  return Array.from(new Set(candidates.map((value) => path.normalize(value))));
 }
 
 function resolveWindowsStartupDir(env: GatewayServiceEnv): string {
@@ -109,50 +132,57 @@ function resolveTaskUser(env: GatewayServiceEnv): string | null {
 export async function readScheduledTaskCommand(
   env: GatewayServiceEnv,
 ): Promise<GatewayServiceCommandConfig | null> {
-  const scriptPath = resolveTaskScriptPath(env);
-  try {
-    const content = await fs.readFile(scriptPath, "utf8");
-    let workingDirectory = "";
-    let commandLine = "";
-    const environment: Record<string, string> = {};
-    for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) {
-        continue;
-      }
-      const lower = line.toLowerCase();
-      if (line.startsWith("@echo")) {
-        continue;
-      }
-      if (lower.startsWith("rem ")) {
-        continue;
-      }
-      if (lower.startsWith("set ")) {
-        const assignment = parseCmdSetAssignment(line.slice(4));
-        if (assignment) {
-          environment[assignment.key] = assignment.value;
+  for (const scriptPath of resolveTaskScriptCandidates(env)) {
+    try {
+      const content = await fs.readFile(scriptPath, "utf8");
+      let workingDirectory = "";
+      let commandLine = "";
+      const environment: Record<string, string> = {};
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+          continue;
         }
+        const lower = line.toLowerCase();
+        if (line.startsWith("@echo")) {
+          continue;
+        }
+        if (lower.startsWith("rem ")) {
+          continue;
+        }
+        if (lower.startsWith("set ")) {
+          const assignment = parseCmdSetAssignment(line.slice(4));
+          if (assignment) {
+            environment[assignment.key] = assignment.value;
+          }
+          continue;
+        }
+        if (lower.startsWith("cd /d ")) {
+          workingDirectory = line.slice("cd /d ".length).trim().replace(/^"|"$/g, "");
+          continue;
+        }
+        commandLine = line;
+        break;
+      }
+      if (!commandLine) {
         continue;
       }
-      if (lower.startsWith("cd /d ")) {
-        workingDirectory = line.slice("cd /d ".length).trim().replace(/^"|"$/g, "");
-        continue;
-      }
-      commandLine = line;
-      break;
+      return {
+        programArguments: parseCmdScriptCommandLine(commandLine),
+        ...(workingDirectory ? { workingDirectory } : {}),
+        ...(Object.keys(environment).length > 0 ? { environment } : {}),
+        sourcePath: scriptPath,
+      };
+    } catch {
+      continue;
     }
-    if (!commandLine) {
-      return null;
-    }
-    return {
-      programArguments: parseCmdScriptCommandLine(commandLine),
-      ...(workingDirectory ? { workingDirectory } : {}),
-      ...(Object.keys(environment).length > 0 ? { environment } : {}),
-      sourcePath: scriptPath,
-    };
-  } catch {
-    return null;
   }
+  return null;
+}
+
+async function resolveInstalledTaskScriptPath(env: GatewayServiceEnv): Promise<string> {
+  const command = await readScheduledTaskCommand(env).catch(() => null);
+  return command?.sourcePath ?? resolveTaskScriptPath(env);
 }
 
 export type ScheduledTaskInfo = {
@@ -313,13 +343,27 @@ function launchFallbackTaskScript(scriptPath: string): void {
   child.unref();
 }
 
-function resolveConfiguredGatewayPort(env: GatewayServiceEnv): number | null {
+async function resolveConfiguredGatewayPort(env: GatewayServiceEnv): Promise<number | null> {
   const raw = env.OPENCLAW_GATEWAY_PORT?.trim();
-  if (!raw) {
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  try {
+    const io = createConfigIO({ env: { ...env } });
+    const snapshot = await io.readConfigFileSnapshot();
+    if (!snapshot.exists || !snapshot.valid) {
+      return null;
+    }
+    const configPort = snapshot.config.gateway?.port;
+    return typeof configPort === "number" && Number.isFinite(configPort) && configPort > 0
+      ? configPort
+      : null;
+  } catch {
     return null;
   }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function parsePositivePort(raw: string | undefined): number | null {
@@ -354,12 +398,73 @@ function parsePortFromProgramArguments(programArguments?: string[]): number | nu
   return null;
 }
 
+const TASK_CONFIG_ROOT_ENV_KEYS = [
+  "OPENCLAW_CONFIG_PATH",
+  "CLAWDBOT_CONFIG_PATH",
+  "OPENCLAW_STATE_DIR",
+  "CLAWDBOT_STATE_DIR",
+  "OPENCLAW_HOME",
+] as const;
+
+function resolveTaskConfigEnvironment(
+  env: GatewayServiceEnv,
+  taskEnvironment?: Record<string, string>,
+  sourcePath?: string,
+): GatewayServiceEnv {
+  if (!taskEnvironment) {
+    if (!sourcePath) {
+      return env;
+    }
+    return inferTaskStateDirFromScriptPath(env, sourcePath, { preserveCurrentPathMatch: false });
+  }
+  const mergedEnvironment = { ...env, ...taskEnvironment };
+  const hasTaskConfigRoot = TASK_CONFIG_ROOT_ENV_KEYS.some((key) => taskEnvironment[key]?.trim());
+  if (hasTaskConfigRoot) {
+    const merged: GatewayServiceEnv = { ...env };
+    for (const key of TASK_CONFIG_ROOT_ENV_KEYS) {
+      delete merged[key];
+    }
+    return { ...merged, ...taskEnvironment };
+  }
+  return inferTaskStateDirFromScriptPath(mergedEnvironment, sourcePath, {
+    preserveCurrentPathMatch: true,
+  });
+}
+
+function inferTaskStateDirFromScriptPath(
+  env: GatewayServiceEnv,
+  sourcePath?: string,
+  options: {
+    preserveCurrentPathMatch: boolean;
+  } = { preserveCurrentPathMatch: true },
+): GatewayServiceEnv {
+  if (!sourcePath) {
+    return env;
+  }
+  const currentScriptPath = resolveTaskScriptPath(env);
+  if (
+    options.preserveCurrentPathMatch &&
+    path.resolve(sourcePath) === path.resolve(currentScriptPath)
+  ) {
+    return env;
+  }
+  const merged: GatewayServiceEnv = { ...env };
+  for (const key of TASK_CONFIG_ROOT_ENV_KEYS) {
+    delete merged[key];
+  }
+  return {
+    ...merged,
+    OPENCLAW_STATE_DIR: path.dirname(sourcePath),
+  };
+}
+
 async function resolveScheduledTaskPort(env: GatewayServiceEnv): Promise<number | null> {
   const command = await readScheduledTaskCommand(env).catch(() => null);
+  const taskEnv = resolveTaskConfigEnvironment(env, command?.environment, command?.sourcePath);
   return (
     parsePortFromProgramArguments(command?.programArguments) ??
     parsePositivePort(command?.environment?.OPENCLAW_GATEWAY_PORT) ??
-    resolveConfiguredGatewayPort(env)
+    (await resolveConfiguredGatewayPort(taskEnv))
   );
 }
 
@@ -490,7 +595,7 @@ async function terminateBusyPortListeners(port: number): Promise<number[]> {
 }
 
 async function resolveFallbackRuntime(env: GatewayServiceEnv): Promise<GatewayServiceRuntime> {
-  const port = (await resolveScheduledTaskPort(env)) ?? resolveConfiguredGatewayPort(env);
+  const port = (await resolveScheduledTaskPort(env)) ?? (await resolveConfiguredGatewayPort(env));
   if (!port) {
     return {
       status: "unknown",
@@ -544,7 +649,7 @@ async function restartStartupEntry(
   if (typeof runtime.pid === "number" && runtime.pid > 0) {
     await terminateGatewayProcessTree(runtime.pid, 300);
   }
-  launchFallbackTaskScript(resolveTaskScriptPath(env));
+  launchFallbackTaskScript(await resolveInstalledTaskScriptPath(env));
   stdout.write(`${formatLine("Restarted Windows login item", resolveTaskName(env))}\n`);
   return { outcome: "completed" };
 }

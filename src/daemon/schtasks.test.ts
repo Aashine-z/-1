@@ -128,12 +128,12 @@ describe("resolveTaskScriptPath", () => {
     {
       name: "uses default path when OPENCLAW_PROFILE is unset",
       env: { USERPROFILE: "C:\\Users\\test" },
-      expected: path.join("C:\\Users\\test", ".openclaw", "gateway.cmd"),
+      expected: path.win32.join("C:\\Users\\test", ".openclaw", "gateway.cmd"),
     },
     {
       name: "uses profile-specific path when OPENCLAW_PROFILE is set to a custom value",
       env: { USERPROFILE: "C:\\Users\\test", OPENCLAW_PROFILE: "jbphoenix" },
-      expected: path.join("C:\\Users\\test", ".openclaw-jbphoenix", "gateway.cmd"),
+      expected: path.win32.join("C:\\Users\\test", ".openclaw-jbphoenix", "gateway.cmd"),
     },
     {
       name: "prefers OPENCLAW_STATE_DIR over profile-derived defaults",
@@ -142,7 +142,7 @@ describe("resolveTaskScriptPath", () => {
         OPENCLAW_PROFILE: "rescue",
         OPENCLAW_STATE_DIR: "C:\\State\\openclaw",
       },
-      expected: path.join("C:\\State\\openclaw", "gateway.cmd"),
+      expected: path.win32.join("C:\\State\\openclaw", "gateway.cmd"),
     },
     {
       name: "falls back to HOME when USERPROFILE is not set",
@@ -302,6 +302,37 @@ describe("readScheduledTaskCommand", () => {
         expect(result).toEqual({
           programArguments: ["node", "gateway.js", "--from-state-dir"],
           sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("falls back to the legacy OS-home script path when OPENCLAW_HOME moves after upgrade", async () => {
+    await withScheduledTaskScript(
+      {
+        env: (tmpDir) => ({
+          OPENCLAW_HOME: path.join(tmpDir, "openclaw-home"),
+        }),
+      },
+      async (env) => {
+        const legacyScriptPath = resolveTaskScriptPath({
+          ...env,
+          OPENCLAW_HOME: undefined,
+          OPENCLAW_STATE_DIR: undefined,
+          CLAWDBOT_STATE_DIR: undefined,
+        });
+        await fs.mkdir(path.dirname(legacyScriptPath), { recursive: true });
+        await fs.writeFile(
+          legacyScriptPath,
+          ["@echo off", "node gateway.js --from-legacy-os-home"].join("\r\n"),
+          "utf8",
+        );
+
+        const result = await readScheduledTaskCommand(env);
+
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--from-legacy-os-home"],
+          sourcePath: legacyScriptPath,
         });
       },
     );
