@@ -215,6 +215,18 @@ export function copyBundledPluginMetadata(params = {}) {
     // remove the older bad node_modules tree so release packs cannot pick it up.
     removePathIfExists(path.join(distPluginDir, GENERATED_BUNDLED_SKILLS_DIR));
     removePathIfExists(path.join(distPluginDir, "node_modules"));
+
+    const packageJsonPath = path.join(pluginDir, "package.json");
+    let packageJson = null;
+    if (fs.existsSync(packageJsonPath)) {
+      packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+      const rewrittenEntries = collectRewrittenPackageEntries(packageJson.openclaw);
+      if (!hasBuiltPluginEntries({ distPluginDir, rewrittenEntries })) {
+        removePathIfExists(distPluginDir);
+        continue;
+      }
+    }
+
     const copiedSkills = copyDeclaredPluginSkillPaths({
       manifest,
       pluginDir,
@@ -226,16 +238,8 @@ export function copyBundledPluginMetadata(params = {}) {
       : manifest;
     writeTextFileIfChanged(distManifestPath, `${JSON.stringify(bundledManifest, null, 2)}\n`);
 
-    const packageJsonPath = path.join(pluginDir, "package.json");
-    if (!fs.existsSync(packageJsonPath)) {
+    if (!packageJson) {
       removeFileIfExists(distPackageJsonPath);
-      continue;
-    }
-
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
-    const rewrittenEntries = collectRewrittenPackageEntries(packageJson.openclaw);
-    if (!hasBuiltPluginEntries({ distPluginDir, rewrittenEntries })) {
-      removePathIfExists(distPluginDir);
       continue;
     }
 
