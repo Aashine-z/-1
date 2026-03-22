@@ -34,6 +34,28 @@ function rewritePackageEntry(entry) {
   return `./${rewritten}`;
 }
 
+function collectRewrittenPackageEntries(openclawConfig) {
+  const rewrittenExtensions = rewritePackageExtensions(openclawConfig?.extensions) ?? [];
+  const rewrittenSetupEntry = rewritePackageEntry(openclawConfig?.setupEntry);
+  return rewrittenSetupEntry
+    ? [...rewrittenExtensions, rewrittenSetupEntry]
+    : rewrittenExtensions;
+}
+
+function hasBuiltPluginEntries(params) {
+  if (!fs.existsSync(params.distPluginDir)) {
+    return false;
+  }
+
+  if (params.rewrittenEntries.length === 0) {
+    return true;
+  }
+
+  return params.rewrittenEntries.every((entry) =>
+    fs.existsSync(path.join(params.distPluginDir, entry.replace(/^\.\//, ""))),
+  );
+}
+
 function ensurePathInsideRoot(rootDir, rawPath) {
   const resolved = path.resolve(rootDir, rawPath);
   const relative = path.relative(rootDir, resolved);
@@ -193,6 +215,18 @@ export function copyBundledPluginMetadata(params = {}) {
     // remove the older bad node_modules tree so release packs cannot pick it up.
     removePathIfExists(path.join(distPluginDir, GENERATED_BUNDLED_SKILLS_DIR));
     removePathIfExists(path.join(distPluginDir, "node_modules"));
+
+    const packageJsonPath = path.join(pluginDir, "package.json");
+    let packageJson = null;
+    if (fs.existsSync(packageJsonPath)) {
+      packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+      const rewrittenEntries = collectRewrittenPackageEntries(packageJson.openclaw);
+      if (!hasBuiltPluginEntries({ distPluginDir, rewrittenEntries })) {
+        removePathIfExists(distPluginDir);
+        continue;
+      }
+    }
+
     const copiedSkills = copyDeclaredPluginSkillPaths({
       manifest,
       pluginDir,
@@ -204,13 +238,11 @@ export function copyBundledPluginMetadata(params = {}) {
       : manifest;
     writeTextFileIfChanged(distManifestPath, `${JSON.stringify(bundledManifest, null, 2)}\n`);
 
-    const packageJsonPath = path.join(pluginDir, "package.json");
-    if (!fs.existsSync(packageJsonPath)) {
+    if (!packageJson) {
       removeFileIfExists(distPackageJsonPath);
       continue;
     }
 
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
     if (packageJson.openclaw && "extensions" in packageJson.openclaw) {
       packageJson.openclaw = {
         ...packageJson.openclaw,
